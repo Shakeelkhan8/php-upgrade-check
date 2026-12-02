@@ -1,0 +1,28 @@
+{
+    "name": "shakeelkhan/php-upgrade-check",
+    "description": "Find what blocks a PHP/Laravel app from moving off PHP 8.2: package PHP constraints from composer.lock, plus compile-time deprecations in your own code.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.2",
+        "composer/semver": "^3.4"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.0",
+        "phpstan/phpstan": "^2.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "UpgradeCheck\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "UpgradeCheck\\Tests\\": "tests/"
+        }
+    },
+    "bin": ["bin/upgrade-check"],
+    "scripts": {
+        "test": "phpunit"
+    }
+}
