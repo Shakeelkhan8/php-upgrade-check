@@ -1,0 +1,168 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use UpgradeCheck\CodePatternScanner;
+use UpgradeCheck\ComposerProject;
+use UpgradeCheck\DeprecationScanner;
+use UpgradeCheck\Finding;
+use UpgradeCheck\LockfileChecker;
+use UpgradeCheck\RuntimePinScanner;
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+
+$usage = <<<'TXT'
+Usage: upgrade-check <project-dir> [options]
+
+  --php=8.4          target PHP version (default 8.4)
+  --from=8.2         version being left; used to find leftover runtime pins (default 8.2)
+  --scan=a,b         also lint these folders for compile-time deprecations and
+                     search them for upgrade-sensitive code. Run with the target
+                     PHP binary, e.g. php8.4 bin/upgrade-check ...
+  --no-dev           ignore packages-dev
+  --all              list every location (text output shows 10 files per rule)
+  --format=json      machine-readable output
+  -h, --help
+
+Exit codes: 0 nothing blocking, 1 blockers or deprecations found, 2 usage error.
+Review hints (code patterns, runtime pins) are reported but do not change the exit code.
+
+TXT;
+
+$opts = ['php' => '8.4', 'from' => '8.2', 'scan' => [], 'dev' => true, 'format' => 'text', 'all' => false];
+$dir = null;
+foreach (array_slice($argv, 1) as $arg) {
+    if (str_starts_with($arg, '--php=')) {
+        $opts['php'] = substr($arg, 6);
+    } elseif (str_starts_with($arg, '--from=')) {
+        $opts['from'] = substr($arg, 7);
+    } elseif (str_starts_with($arg, '--scan=')) {
+        $opts['scan'] = array_values(array_filter(explode(',', substr($arg, 7))));
+    } elseif ($arg === '--no-dev') {
+        $opts['dev'] = false;
+    } elseif ($arg === '--all') {
+        $opts['all'] = true;
+    } elseif ($arg === '--format=json') {
+        $opts['format'] = 'json';
+    } elseif ($arg === '-h' || $arg === '--help') {
+        fwrite(STDOUT, $usage);
+        exit(0);
+    } elseif ($dir === null && !str_starts_with($arg, '-')) {
+        $dir = rtrim($arg, '/\\');
+    } else {
+        fwrite(STDERR, "Unexpected argument: {$arg}\n\n{$usage}");
+        exit(2);
+    }
+}
+
+if ($dir === null || !is_file("{$dir}/composer.lock")) {
+    fwrite(STDERR, 'No composer.lock found' . ($dir !== null ? " in {$dir}" : '') . ".\n\n{$usage}");
+    exit(2);
+}
+
+$project = ComposerProject::fromDirectory($dir);
+$requirePhp = $project->requirePhp();
+$platformPin = $project->platformPhp();
+$laravel = $project->packageVersion('laravel/framework');
+
+$packages = (new LockfileChecker())->check($project, $opts['php'], $opts['dev']);
+$blocking = array_values(array_filter($packages, static fn (array $r): bool => $r['status'] === LockfileChecker::BLOCKS));
+$unknown = array_values(array_filter($packages, static fn (array $r): bool => $r['status'] === LockfileChecker::UNKNOWN));
+
+$scanPaths = [];
+foreach ($opts['scan'] as $p) {
+    if (file_exists("{$dir}/{$p}")) {
+        $scanPaths[] = "{$dir}/{$p}";
+    } else {
+        // A typo here would otherwise read as "0 deprecations".
+        fwrite(STDERR, "warning: --scan path not found, skipped: {$p}\n");
+    }
+}
+$deprecations = $scanPaths ? (new DeprecationScanner())->scan($scanPaths) : [];
+$patterns = $scanPaths ? (new CodePatternScanner())->scan($scanPaths) : [];
+$pins = (new RuntimePinScanner())->scan([$dir], $opts['from']);
+
+$rel = static fn (string $file): string => ltrim(str_replace('\\', '/', substr($file, strlen($dir))), '/');
+
+if ($opts['format'] === 'json') {
+    $relFinding = static fn (Finding $f): array => ['file' => $rel($f->file)] + $f->jsonSerialize();
+    echo json_encode([
+        'target_php' => $opts['php'],
+        'running_php' => PHP_VERSION,
+        'project' => [
+            'require_php' => $requirePhp,
+            'config_platform_php' => $platformPin,
+            'laravel_framework' => $laravel,
+        ],
+        'packages' => ['checked' => count($packages), 'blocking' => $blocking, 'unknown' => $unknown],
+        'compile_deprecations' => array_map($relFinding, $deprecations),
+        'code_patterns' => array_map($relFinding, $patterns),
+        'runtime_pins' => array_map($relFinding, $pins),
+        'rules' => CodePatternScanner::RULES,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+} else {
+    // Group by rule, then by file, so 200 hits in old migrations read as one decision, not 200 lines.
+    $section = static function (string $title, Finding ...$findings) use ($rel, $opts): void {
+        echo "\n{$title}: " . count($findings) . "\n";
+        $byRule = [];
+        foreach ($findings as $f) {
+            $byRule[$f->rule][$rel($f->file)][] = $f;
+        }
+        foreach ($byRule as $rule => $files) {
+            $why = CodePatternScanner::RULES[$rule] ?? null;
+            if (count($byRule) > 1 || $why !== null) {
+                echo "  [{$rule}] " . array_sum(array_map('count', $files)) . ' in ' . count($files) . " file(s)\n";
+            }
+            if ($why !== null) {
+                echo '    ' . wordwrap($why, 96, "\n    ") . "\n";
+            }
+            $shown = 0;
+            foreach ($files as $file => $hits) {
+                if (!$opts['all'] && $shown++ === 10) {
+                    echo '    ... ' . (count($files) - 10) . " more file(s); --all or --format=json lists everything\n";
+                    break;
+                }
+                $lines = implode(', ', array_map(static fn (Finding $f): string => (string) $f->line, $hits));
+                $msgs = array_values(array_unique(array_map(static fn (Finding $f): string => $f->message, $hits)));
+                // Rules explained above only need locations; the rest carry detail per hit.
+                $detail = count($msgs) === 1 && !in_array($rule, ['migration-change', 'has-uuids'], true) ? "  {$msgs[0]}" : '';
+                echo "    {$file}:{$lines}{$detail}\n";
+                if (count($msgs) > 1) {
+                    foreach ($hits as $h) {
+                        echo "      {$h->line}: {$h->message}\n";
+                    }
+                }
+            }
+        }
+    };
+
+    echo "Target PHP {$opts['php']} (running " . PHP_VERSION . ")\n";
+    echo 'require.php:          ' . ($requirePhp ?? '(not set)') . "\n";
+    echo 'config.platform.php:  ' . ($platformPin ?? '(not set)') . ($platformPin !== null && version_compare($platformPin, $opts['php'], '<') ? '  <- composer will keep resolving for this version' : '') . "\n";
+    echo 'laravel/framework:    ' . ($laravel ?? '(not installed)') . "\n";
+
+    echo "\nPackages: " . count($packages) . ' checked, ' . count($blocking) . " block PHP {$opts['php']}, " . count($unknown) . " declare no PHP constraint\n";
+    foreach ($blocking as $r) {
+        printf("  BLOCKS   %-42s %-12s php %s%s\n", $r['package'], $r['version'], $r['constraint'], $r['dev'] ? ' (dev)' : '');
+    }
+    foreach ($unknown as $r) {
+        printf("  UNKNOWN  %-42s %-12s%s\n", $r['package'], $r['version'], $r['dev'] ? ' (dev)' : '');
+    }
+
+    if ($scanPaths) {
+        if (version_compare(PHP_VERSION, $opts['php'], '<')) {
+            echo "\nNote: running on " . PHP_VERSION . ", below the target; deprecations introduced in {$opts['php']} will not appear.\n";
+        }
+        $section('Compile-time deprecations (' . implode(', ', $opts['scan']) . ')', ...$deprecations);
+        $section('Code to review', ...$patterns);
+    }
+    $section("Runtime pins on PHP {$opts['from']}", ...$pins);
+}
+
+exit(($blocking || $deprecations) ? 1 : 0);

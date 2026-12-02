@@ -1,0 +1,7 @@
+{
+    "packages": [
+        {"name": "laravel/framework", "version": "v10.48.0", "require": {"php": "^8.1"}},
+        {"name": "acme/legacy", "version": "1.2.0", "require": {"php": "^7.4|~8.0.0|~8.1.0|~8.2.0"}}
+    ],
+    "packages-dev": []
+}
