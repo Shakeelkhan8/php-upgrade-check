@@ -1,0 +1,6 @@
+services:
+  app:
+    build: .
+    image: myapp-php8.2:latest
+  redis:
+    image: redis:7.2
