@@ -2,6 +2,7 @@ parameters:
     level: max
     paths:
         - src
+        - bin/upgrade-check
         - tests
     excludePaths:
         - tests/fixtures (?)
